@@ -310,7 +310,10 @@ const useRecipeStore = create<RecipeStore>()(
       },
 
       removeRecipe: (recipeId: string) => {
-        set({ recipes: get().recipes.filter((r) => r.id !== recipeId) });
+        set((state) => ({
+          recipes: state.recipes.filter((r) => r.id !== recipeId),
+          favoriteIds: state.favoriteIds.filter((id) => id !== recipeId),
+        }));
       },
 
       addVideo: (video: Video) => {
