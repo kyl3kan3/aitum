@@ -10,7 +10,6 @@
  */
 
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { Platform } from "react-native";
 
 // Cloud storage keys
 const STORAGE_KEYS = {
@@ -92,37 +91,61 @@ function generateId(): string {
 // Cloud Backend Class
 class VibecodeCloud {
   private isInitialized = false;
+  private readonly writes = new Map<string, Promise<void>>();
+
+  // Queue the entire read-modify-write operation per key in this JS runtime.
+  // Each caller receives its own failure. Later writes still run and re-read.
+  private serialize<T>(key: string, operation: () => Promise<T>): Promise<T> {
+    const previous = this.writes.get(key) ?? Promise.resolve();
+    const result = previous.then(operation);
+    this.writes.set(key, result.then(() => undefined, () => undefined));
+    return result;
+  }
+
+  private async readList<T extends { id: string }>(key: string): Promise<T[] | null> {
+    const data = await AsyncStorage.getItem(key);
+    if (data === null) return null;
+    const list: unknown = JSON.parse(data);
+    if (!Array.isArray(list) || list.some((item) => typeof item?.id !== "string")) {
+      throw new Error("Unexpected format in local storage");
+    }
+    return list;
+  }
 
   async initialize(): Promise<void> {
-    if (this.isInitialized) return;
+    return this.serialize(STORAGE_KEYS.USER_PROFILE, async () => {
+      if (this.isInitialized) return;
 
-    // Ensure default data structures exist
-    const profile = await this.getUserProfile();
-    if (!profile) {
-      await this.createUserProfile({
-        cookingLevel: "beginner",
-        cookingGoals: [],
-        dietaryPreferences: [],
-      });
-    }
+      // Ensure default data structures exist
+      const profile = await this.getUserProfile();
+      if (!profile) {
+        await this.writeNewProfile({
+          cookingLevel: "beginner",
+          cookingGoals: [],
+          dietaryPreferences: [],
+        });
+      }
 
-    this.isInitialized = true;
-    console.log("[VibecodeCloud] Initialized");
+      this.isInitialized = true;
+      console.log("[VibecodeCloud] Initialized");
+    });
   }
 
   // ============ USER PROFILE ============
 
   async getUserProfile(): Promise<UserProfile | null> {
-    try {
-      const data = await AsyncStorage.getItem(STORAGE_KEYS.USER_PROFILE);
-      return data ? JSON.parse(data) : null;
-    } catch (error) {
-      console.error("[VibecodeCloud] Error getting user profile:", error);
-      return null;
-    }
+    const data = await AsyncStorage.getItem(STORAGE_KEYS.USER_PROFILE);
+    if (data === null) return null;
+    const profile = JSON.parse(data);
+    if (typeof profile?.id !== "string") throw new Error("Invalid local profile");
+    return profile;
   }
 
   async createUserProfile(data: Partial<UserProfile>): Promise<UserProfile> {
+    return this.serialize(STORAGE_KEYS.USER_PROFILE, () => this.writeNewProfile(data));
+  }
+
+  private async writeNewProfile(data: Partial<UserProfile>): Promise<UserProfile> {
     const profile: UserProfile = {
       id: generateId(),
       cookingLevel: data.cookingLevel || "beginner",
@@ -139,29 +162,25 @@ class VibecodeCloud {
   }
 
   async updateUserProfile(updates: Partial<UserProfile>): Promise<UserProfile | null> {
-    const profile = await this.getUserProfile();
-    if (!profile) return null;
+    return this.serialize(STORAGE_KEYS.USER_PROFILE, async () => {
+      const profile = await this.getUserProfile();
+      if (!profile) return null;
 
-    const updated: UserProfile = {
-      ...profile,
-      ...updates,
-      updatedAt: new Date().toISOString(),
-    };
+      const updated: UserProfile = {
+        ...profile,
+        ...updates,
+        updatedAt: new Date().toISOString(),
+      };
 
-    await AsyncStorage.setItem(STORAGE_KEYS.USER_PROFILE, JSON.stringify(updated));
-    return updated;
+      await AsyncStorage.setItem(STORAGE_KEYS.USER_PROFILE, JSON.stringify(updated));
+      return updated;
+    });
   }
 
   // ============ RECIPES ============
 
   async getRecipes(): Promise<CloudRecipe[]> {
-    try {
-      const data = await AsyncStorage.getItem(STORAGE_KEYS.SAVED_RECIPES);
-      return data ? JSON.parse(data) : [];
-    } catch (error) {
-      console.error("[VibecodeCloud] Error getting recipes:", error);
-      return [];
-    }
+    return (await this.readList<CloudRecipe>(STORAGE_KEYS.SAVED_RECIPES)) ?? [];
   }
 
   async getRecipe(id: string): Promise<CloudRecipe | null> {
@@ -170,23 +189,31 @@ class VibecodeCloud {
   }
 
   async saveRecipe(recipe: Omit<CloudRecipe, "id" | "createdAt" | "updatedAt">): Promise<CloudRecipe> {
-    const recipes = await this.getRecipes();
+    return this.serialize(STORAGE_KEYS.SAVED_RECIPES, async () => {
+      const recipes = await this.getRecipes();
 
-    const newRecipe: CloudRecipe = {
-      ...recipe,
-      id: generateId(),
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
+      const newRecipe: CloudRecipe = {
+        ...recipe,
+        id: generateId(),
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
 
-    recipes.push(newRecipe);
-    await AsyncStorage.setItem(STORAGE_KEYS.SAVED_RECIPES, JSON.stringify(recipes));
+      recipes.push(newRecipe);
+      await AsyncStorage.setItem(STORAGE_KEYS.SAVED_RECIPES, JSON.stringify(recipes));
 
-    console.log("[VibecodeCloud] Recipe saved:", newRecipe.title);
-    return newRecipe;
+      return newRecipe;
+    });
   }
 
   async updateRecipe(id: string, updates: Partial<CloudRecipe>): Promise<CloudRecipe | null> {
+    return this.serialize(STORAGE_KEYS.SAVED_RECIPES, () => this.editRecipe(id, () => updates));
+  }
+
+  private async editRecipe(
+    id: string,
+    changes: (recipe: CloudRecipe) => Partial<CloudRecipe>
+  ): Promise<CloudRecipe | null> {
     const recipes = await this.getRecipes();
     const index = recipes.findIndex((r) => r.id === id);
 
@@ -194,7 +221,7 @@ class VibecodeCloud {
 
     recipes[index] = {
       ...recipes[index],
-      ...updates,
+      ...changes(recipes[index]),
       updatedAt: new Date().toISOString(),
     };
 
@@ -203,20 +230,21 @@ class VibecodeCloud {
   }
 
   async deleteRecipe(id: string): Promise<boolean> {
-    const recipes = await this.getRecipes();
-    const filtered = recipes.filter((r) => r.id !== id);
+    return this.serialize(STORAGE_KEYS.SAVED_RECIPES, async () => {
+      const recipes = await this.getRecipes();
+      const filtered = recipes.filter((r) => r.id !== id);
 
-    if (filtered.length === recipes.length) return false;
+      if (filtered.length === recipes.length) return false;
 
-    await AsyncStorage.setItem(STORAGE_KEYS.SAVED_RECIPES, JSON.stringify(filtered));
-    return true;
+      await AsyncStorage.setItem(STORAGE_KEYS.SAVED_RECIPES, JSON.stringify(filtered));
+      return true;
+    });
   }
 
   async toggleFavorite(id: string): Promise<CloudRecipe | null> {
-    const recipe = await this.getRecipe(id);
-    if (!recipe) return null;
-
-    return this.updateRecipe(id, { isFavorite: !recipe.isFavorite });
+    return this.serialize(STORAGE_KEYS.SAVED_RECIPES, () =>
+      this.editRecipe(id, (recipe) => ({ isFavorite: !recipe.isFavorite }))
+    );
   }
 
   async getFavoriteRecipes(): Promise<CloudRecipe[]> {
@@ -244,46 +272,38 @@ class VibecodeCloud {
   // ============ SCAN HISTORY ============
 
   async getScanHistory(): Promise<ScanHistoryItem[]> {
-    try {
-      const data = await AsyncStorage.getItem(STORAGE_KEYS.SCAN_HISTORY);
-      return data ? JSON.parse(data) : [];
-    } catch (error) {
-      console.error("[VibecodeCloud] Error getting scan history:", error);
-      return [];
-    }
+    return (await this.readList<ScanHistoryItem>(STORAGE_KEYS.SCAN_HISTORY)) ?? [];
   }
 
   async addScanToHistory(scan: Omit<ScanHistoryItem, "id" | "scannedAt">): Promise<ScanHistoryItem> {
-    const history = await this.getScanHistory();
+    return this.serialize(STORAGE_KEYS.SCAN_HISTORY, async () => {
+      const history = await this.getScanHistory();
 
-    const newScan: ScanHistoryItem = {
-      ...scan,
-      id: generateId(),
-      scannedAt: new Date().toISOString(),
-    };
+      const newScan: ScanHistoryItem = {
+        ...scan,
+        id: generateId(),
+        scannedAt: new Date().toISOString(),
+      };
 
-    // Keep last 50 scans
-    const updated = [newScan, ...history].slice(0, 50);
-    await AsyncStorage.setItem(STORAGE_KEYS.SCAN_HISTORY, JSON.stringify(updated));
+      // Keep last 50 scans
+      const updated = [newScan, ...history].slice(0, 50);
+      await AsyncStorage.setItem(STORAGE_KEYS.SCAN_HISTORY, JSON.stringify(updated));
 
-    console.log("[VibecodeCloud] Scan added to history");
-    return newScan;
+      console.log("[VibecodeCloud] Scan added to history");
+      return newScan;
+    });
   }
 
   async clearScanHistory(): Promise<void> {
-    await AsyncStorage.setItem(STORAGE_KEYS.SCAN_HISTORY, JSON.stringify([]));
+    return this.serialize(STORAGE_KEYS.SCAN_HISTORY, async () => {
+      await AsyncStorage.setItem(STORAGE_KEYS.SCAN_HISTORY, JSON.stringify([]));
+    });
   }
 
   // ============ MEAL PLANS ============
 
   async getMealPlans(): Promise<CloudMealPlan[]> {
-    try {
-      const data = await AsyncStorage.getItem(STORAGE_KEYS.MEAL_PLANS);
-      return data ? JSON.parse(data) : [];
-    } catch (error) {
-      console.error("[VibecodeCloud] Error getting meal plans:", error);
-      return [];
-    }
+    return (await this.readList<CloudMealPlan>(STORAGE_KEYS.MEAL_PLANS)) ?? [];
   }
 
   async getMealPlanForDate(date: string): Promise<CloudMealPlan[]> {
@@ -292,129 +312,140 @@ class VibecodeCloud {
   }
 
   async addMealPlan(plan: Omit<CloudMealPlan, "id" | "createdAt">): Promise<CloudMealPlan> {
-    const plans = await this.getMealPlans();
+    return this.serialize(STORAGE_KEYS.MEAL_PLANS, async () => {
+      const plans = await this.getMealPlans();
 
-    // Remove existing meal for same date/type
-    const filtered = plans.filter(
-      (p) => !(p.date === plan.date && p.mealType === plan.mealType)
-    );
+      // Remove existing meal for same date/type
+      const filtered = plans.filter(
+        (p) => !(p.date === plan.date && p.mealType === plan.mealType)
+      );
 
-    const newPlan: CloudMealPlan = {
-      ...plan,
-      id: generateId(),
-      createdAt: new Date().toISOString(),
-    };
+      const newPlan: CloudMealPlan = {
+        ...plan,
+        id: generateId(),
+        createdAt: new Date().toISOString(),
+      };
 
-    filtered.push(newPlan);
-    await AsyncStorage.setItem(STORAGE_KEYS.MEAL_PLANS, JSON.stringify(filtered));
+      filtered.push(newPlan);
+      await AsyncStorage.setItem(STORAGE_KEYS.MEAL_PLANS, JSON.stringify(filtered));
 
-    return newPlan;
+      return newPlan;
+    });
   }
 
   async removeMealPlan(id: string): Promise<boolean> {
-    const plans = await this.getMealPlans();
-    const filtered = plans.filter((p) => p.id !== id);
+    return this.serialize(STORAGE_KEYS.MEAL_PLANS, async () => {
+      const plans = await this.getMealPlans();
+      const filtered = plans.filter((p) => p.id !== id);
 
-    if (filtered.length === plans.length) return false;
+      if (filtered.length === plans.length) return false;
 
-    await AsyncStorage.setItem(STORAGE_KEYS.MEAL_PLANS, JSON.stringify(filtered));
-    return true;
+      await AsyncStorage.setItem(STORAGE_KEYS.MEAL_PLANS, JSON.stringify(filtered));
+      return true;
+    });
   }
 
   // ============ COLLECTIONS ============
 
   async getCollections(): Promise<CloudCollection[]> {
-    try {
-      const data = await AsyncStorage.getItem(STORAGE_KEYS.COLLECTIONS);
-      if (data) return JSON.parse(data);
+    return this.serialize(STORAGE_KEYS.COLLECTIONS, () => this.loadCollections());
+  }
 
-      // Return default collections
-      const defaults: CloudCollection[] = [
-        {
-          id: "favorites",
-          name: "Favorites",
-          icon: "heart",
-          color: "#ef4444",
-          recipeIds: [],
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        },
-        {
-          id: "quick-meals",
-          name: "Quick Meals",
-          icon: "zap",
-          color: "#f59e0b",
-          recipeIds: [],
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        },
-      ];
+  private async loadCollections(): Promise<CloudCollection[]> {
+    const collections = await this.readList<CloudCollection>(STORAGE_KEYS.COLLECTIONS);
+    if (collections !== null) return collections;
 
-      await AsyncStorage.setItem(STORAGE_KEYS.COLLECTIONS, JSON.stringify(defaults));
-      return defaults;
-    } catch (error) {
-      console.error("[VibecodeCloud] Error getting collections:", error);
-      return [];
-    }
+    // Return default collections
+    const defaults: CloudCollection[] = [
+      {
+        id: "favorites",
+        name: "Favorites",
+        icon: "heart",
+        color: "#ef4444",
+        recipeIds: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      {
+        id: "quick-meals",
+        name: "Quick Meals",
+        icon: "zap",
+        color: "#f59e0b",
+        recipeIds: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+    ];
+
+    await AsyncStorage.setItem(STORAGE_KEYS.COLLECTIONS, JSON.stringify(defaults));
+    return defaults;
   }
 
   async createCollection(
     collection: Omit<CloudCollection, "id" | "createdAt" | "updatedAt" | "recipeIds">
   ): Promise<CloudCollection> {
-    const collections = await this.getCollections();
+    return this.serialize(STORAGE_KEYS.COLLECTIONS, async () => {
+      const collections = await this.loadCollections();
 
-    const newCollection: CloudCollection = {
-      ...collection,
-      id: generateId(),
-      recipeIds: [],
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
+      const newCollection: CloudCollection = {
+        ...collection,
+        id: generateId(),
+        recipeIds: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
 
-    collections.push(newCollection);
-    await AsyncStorage.setItem(STORAGE_KEYS.COLLECTIONS, JSON.stringify(collections));
+      collections.push(newCollection);
+      await AsyncStorage.setItem(STORAGE_KEYS.COLLECTIONS, JSON.stringify(collections));
 
-    return newCollection;
+      return newCollection;
+    });
   }
 
   async addRecipeToCollection(collectionId: string, recipeId: string): Promise<CloudCollection | null> {
-    const collections = await this.getCollections();
-    const index = collections.findIndex((c) => c.id === collectionId);
+    return this.serialize(STORAGE_KEYS.COLLECTIONS, async () => {
+      const collections = await this.loadCollections();
+      const index = collections.findIndex((c) => c.id === collectionId);
 
-    if (index === -1) return null;
+      if (index === -1) return null;
 
-    if (!collections[index].recipeIds.includes(recipeId)) {
-      collections[index].recipeIds.push(recipeId);
-      collections[index].updatedAt = new Date().toISOString();
-      await AsyncStorage.setItem(STORAGE_KEYS.COLLECTIONS, JSON.stringify(collections));
-    }
+      if (!collections[index].recipeIds.includes(recipeId)) {
+        collections[index].recipeIds.push(recipeId);
+        collections[index].updatedAt = new Date().toISOString();
+        await AsyncStorage.setItem(STORAGE_KEYS.COLLECTIONS, JSON.stringify(collections));
+      }
 
-    return collections[index];
+      return collections[index];
+    });
   }
 
   async removeRecipeFromCollection(collectionId: string, recipeId: string): Promise<CloudCollection | null> {
-    const collections = await this.getCollections();
-    const index = collections.findIndex((c) => c.id === collectionId);
+    return this.serialize(STORAGE_KEYS.COLLECTIONS, async () => {
+      const collections = await this.loadCollections();
+      const index = collections.findIndex((c) => c.id === collectionId);
 
-    if (index === -1) return null;
+      if (index === -1) return null;
 
-    collections[index].recipeIds = collections[index].recipeIds.filter((id) => id !== recipeId);
-    collections[index].updatedAt = new Date().toISOString();
-    await AsyncStorage.setItem(STORAGE_KEYS.COLLECTIONS, JSON.stringify(collections));
+      collections[index].recipeIds = collections[index].recipeIds.filter((id) => id !== recipeId);
+      collections[index].updatedAt = new Date().toISOString();
+      await AsyncStorage.setItem(STORAGE_KEYS.COLLECTIONS, JSON.stringify(collections));
 
-    return collections[index];
+      return collections[index];
+    });
   }
 
   async deleteCollection(id: string): Promise<boolean> {
-    if (id === "favorites") return false; // Protect default
+    return this.serialize(STORAGE_KEYS.COLLECTIONS, async () => {
+      if (id === "favorites") return false; // Protect default
 
-    const collections = await this.getCollections();
-    const filtered = collections.filter((c) => c.id !== id);
+      const collections = await this.loadCollections();
+      const filtered = collections.filter((c) => c.id !== id);
 
-    if (filtered.length === collections.length) return false;
+      if (filtered.length === collections.length) return false;
 
-    await AsyncStorage.setItem(STORAGE_KEYS.COLLECTIONS, JSON.stringify(filtered));
-    return true;
+      await AsyncStorage.setItem(STORAGE_KEYS.COLLECTIONS, JSON.stringify(filtered));
+      return true;
+    });
   }
 
   // ============ SYNC ============
@@ -424,7 +455,9 @@ class VibecodeCloud {
   }
 
   async updateSyncTimestamp(): Promise<void> {
-    await AsyncStorage.setItem(STORAGE_KEYS.SYNC_TIMESTAMP, new Date().toISOString());
+    return this.serialize(STORAGE_KEYS.SYNC_TIMESTAMP, async () => {
+      await AsyncStorage.setItem(STORAGE_KEYS.SYNC_TIMESTAMP, new Date().toISOString());
+    });
   }
 
   async exportAllData(): Promise<object> {
@@ -448,9 +481,13 @@ class VibecodeCloud {
 
   async clearAllData(): Promise<void> {
     await Promise.all(
-      Object.values(STORAGE_KEYS).map((key) => AsyncStorage.removeItem(key))
+      Object.values(STORAGE_KEYS).map((key) =>
+        this.serialize(key, async () => {
+          await AsyncStorage.removeItem(key);
+          if (key === STORAGE_KEYS.USER_PROFILE) this.isInitialized = false;
+        })
+      )
     );
-    this.isInitialized = false;
     console.log("[VibecodeCloud] All data cleared");
   }
 }
