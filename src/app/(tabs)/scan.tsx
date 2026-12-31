@@ -152,6 +152,8 @@ export default function ScanScreen() {
     setRecipes([]);
     setError(null);
     setSavedRecipeIds(new Set());
+    saveRecipeMutation.reset();
+    addScanMutation.reset();
   };
 
   const handleAnalyze = async () => {
@@ -327,6 +329,17 @@ export default function ScanScreen() {
               <Animated.View entering={FadeIn} className="mx-5 mb-4 p-4 rounded-xl bg-red-500/10">
                 <Text className="text-red-500 text-center">{error}</Text>
               </Animated.View>
+            )}
+
+            {addScanMutation.isError && (
+              <Text accessibilityRole="alert" className="mx-5 mb-4 text-red-500">
+                Could not confirm this scan was saved to history.
+              </Text>
+            )}
+            {saveRecipeMutation.isError && (
+              <Text accessibilityRole="alert" className="mx-5 mb-4 text-red-500">
+                Could not confirm the recipe was saved. Check your saved recipes before trying again.
+              </Text>
             )}
 
             {/* Detected Ingredients */}

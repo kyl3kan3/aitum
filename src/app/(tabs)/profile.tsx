@@ -41,8 +41,8 @@ export default function ProfileScreen() {
   const collectionsCount = useAppStore((s) => s.collections.length);
 
   // Cloud data
-  const { data: cloudRecipes = [] } = useCloudRecipes();
-  const { data: scanHistory = [] } = useScanHistory();
+  const { data: cloudRecipes = [], isError: recipeError } = useCloudRecipes();
+  const { data: scanHistory = [], isError: scanError } = useScanHistory();
 
   const favoriteRecipes = recipes.filter((r) => favoriteIds.includes(r.id));
 
@@ -57,9 +57,9 @@ export default function ProfileScreen() {
   };
 
   const stats = [
-    { label: "Saved Recipes", value: cloudRecipes.length, icon: CloudUpload, color: "#10B981" },
+    { label: "Saved Recipes", value: recipeError ? "—" : cloudRecipes.length, icon: CloudUpload, color: "#10B981" },
     { label: "Favorites", value: favoriteIds.length, icon: Heart, color: "#ef4444" },
-    { label: "Scans", value: scanHistory.length, icon: Camera, color: "#8b5cf6" },
+    { label: "Scans", value: scanError ? "—" : scanHistory.length, icon: Camera, color: "#8b5cf6" },
   ];
 
   const menuItems = [
@@ -130,6 +130,12 @@ export default function ProfileScreen() {
               <Text className="text-white font-semibold text-base ml-2">Take Photo</Text>
             </Pressable>
           </Animated.View>
+
+          {(recipeError || scanError) && (
+            <Text accessibilityRole="alert" className="mx-5 mt-4 text-red-500">
+              Could not load all saved data. The list may be out of date.
+            </Text>
+          )}
 
           {/* Cloud Saved Recipes */}
           {cloudRecipes.length > 0 && (
