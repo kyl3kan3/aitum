@@ -3,7 +3,6 @@ import { View } from 'react-native';
 import { Tabs } from 'expo-router';
 import { Home, Video, User, ScanLine } from 'lucide-react-native';
 import { useTheme } from '@/lib/theme-context';
-import { useClientOnlyValue } from '@/lib/useClientOnlyValue';
 
 export default function TabLayout() {
   const { colors, isDark } = useTheme();
@@ -24,7 +23,7 @@ export default function TabLayout() {
           fontWeight: '500',
           marginTop: 4,
         },
-        headerShown: useClientOnlyValue(false, false),
+        headerShown: false,
       }}
     >
       <Tabs.Screen
@@ -95,13 +94,6 @@ export default function TabLayout() {
               strokeWidth={focused ? 2.5 : 2}
             />
           ),
-        }}
-      />
-      {/* Hide the two.tsx route from tabs */}
-      <Tabs.Screen
-        name="two"
-        options={{
-          href: null,
         }}
       />
     </Tabs>
